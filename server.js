@@ -1,39 +1,31 @@
-// server.js — kết hợp DChart (polling) + PriceAPI (WebSocket realtime)
+// server.js — lấy giá cổ phiếu từ DChart của VNDIRECT
 
 const express = require('express');
 const cors = require('cors');
-const { WebSocketServer } = require('ws');
-// const fetch = require('node-fetch');
 
 const app = express();
-// Cho phép frontend Netlify truy cập
+// Cho phép frontend Netlify và máy dev truy cập
 app.use(cors({
-  origin: 'https://tmstock.netlify.app' // hoặc '*' cho tất cả (không khuyến nghị production)
+  origin: ['https://tmstock.netlify.app', 'http://localhost:4005']
 }));
 
-// app.use(cors());
-app.use(express.json());
-
-const PORT = 3000;
+const PORT = process.env.PORT || 3000;
 const DCHART_URL = 'https://dchart-api.vndirect.com.vn/dchart/history';
-const PRICE_WS_URL = 'wss://price-api.vndirect.com.vn/realtime';
 
-const cache = new Map();
-const clients = new Set();
-
-// --- Hàm lấy dữ liệu lịch sử ---
+// --- Lấy giá phiên gần nhất của một mã ---
 async function fetchHistory(symbol) {
   const now = Math.floor(Date.now() / 1000);
-  const from = now - 3 * 86400; // 3 ngày gần nhất
-  const url = `${DCHART_URL}?symbol=${symbol}&resolution=D&from=${from}&to=${now}`;
-  const res = await fetch(url);
+  const from = now - 30 * 86400; // 30 ngày, để luôn có phiên trước kể cả sau cuối tuần hoặc nghỉ Tết
+  const url = `${DCHART_URL}?symbol=${encodeURIComponent(symbol)}&resolution=D&from=${from}&to=${now}`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const json = await res.json();
-  if (json.s !== 'ok' || json.t.length === 0) return null;
+  if (json.s !== 'ok' || !json.t?.length) return null;
   const i = json.t.length - 1;
   return {
     code: symbol,
     close: json.c[i],
-    reference: json.c[i - 1],
+    reference: json.c[i - 1] ?? json.o[i],
     open: json.o[i],
     high: json.h[i],
     low: json.l[i],
@@ -44,71 +36,28 @@ async function fetchHistory(symbol) {
 
 // --- REST endpoint ---
 app.get('/api/stocks', async (req, res) => {
-  const symbols = (req.query.symbols || '')
+  const symbols = String(req.query.symbols || '')
     .split(',')
     .map((s) => s.trim().toUpperCase())
     .filter(Boolean);
 
   const results = {};
-  for (const s of symbols) {
-    const data = await fetchHistory(s);
-    if (data) {
-      cache.set(s, data);
-      results[s] = data;
+  let failed = 0;
+  await Promise.all(symbols.map(async (s) => {
+    try {
+      const data = await fetchHistory(s);
+      if (data) results[s] = data;
+    } catch (err) {
+      failed++;
+      console.error(`[DChart] ${s}:`, err.message);
     }
+  }));
+
+  // Lỗi toàn bộ thì báo lỗi, để frontend hiện thông báo thay vì danh sách trống
+  if (failed > 0 && failed === symbols.length) {
+    return res.status(502).json({ error: 'Không lấy được giá từ VNDIRECT' });
   }
   res.json({ data: results });
 });
 
-// --- WebSocket server (cho client Angular) ---
-const server = app.listen(PORT, () => console.log(`Server running on http://localhost:${PORT}`));
-const wss = new WebSocketServer({ server });
-
-// --- Kết nối tới WebSocket realtime của VNDIRECT ---
-const vndWS = new (require('ws'))(PRICE_WS_URL);
-
-vndWS.on('open', () => {
-  console.log('[VNDIRECT] Realtime WS connected');
-  // Sub các mã mặc định
-  vndWS.send(JSON.stringify({ type: 'SUBSCRIBE', codes: [] }));
-});
-
-vndWS.on('message', (raw) => {
-  try {
-    const msg = JSON.parse(raw.toString());
-    if (msg && msg.code && msg.price) {
-      cache.set(msg.code, {
-        ...(cache.get(msg.code) || {}),
-        code: msg.code,
-        price: msg.price,
-        change: msg.change,
-        pctChange: msg.pctChange,
-        time: msg.time,
-      });
-      // Gửi realtime cho tất cả client Angular
-      const data = JSON.stringify({ type: 'tick', data: msg });
-      for (const ws of clients) {
-        if (ws.readyState === ws.OPEN) ws.send(data);
-      }
-    }
-  } catch (err) {
-    console.warn('[VNDIRECT WS Error]', err);
-  }
-});
-
-wss.on('connection', (ws) => {
-  console.log('[Client] connected');
-  clients.add(ws);
-  ws.on('close', () => clients.delete(ws));
-
-  ws.on('message', (raw) => {
-    try {
-      const msg = JSON.parse(raw.toString());
-      if (msg.action === 'subscribe') {
-        vndWS.send(JSON.stringify({ type: 'SUBSCRIBE', codes: msg.symbols }));
-      }
-    } catch (err) {
-      console.warn('Invalid message', err);
-    }
-  });
-});
+app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
